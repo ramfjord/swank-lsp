@@ -17,9 +17,11 @@
   buffer
   version
   language-id
-  ;; Cached line-starts vector over DOC-TEXT. Invalidated whenever
-  ;; BUFFER changes. Built lazily by ENSURE-LINE-STARTS.
-  (line-starts nil)
+  ;; Cached line-starts vector over SOURCE-TEXT (not doc-text -- LSP
+  ;; positions arrive in source coordinates, so every inbound /
+  ;; outbound conversion wants source-text line-starts). Invalidated
+  ;; whenever BUFFER changes. Built lazily by ENSURE-SOURCE-LINE-STARTS.
+  (source-line-starts nil)
   ;; Cached cl-scope-resolver:analysis of doc-text. Invalidated on text
   ;; change (set to NIL in did-change-handler). Built lazily by
   ;; ENSURE-DOCUMENT-ANALYSIS so the first definition / references
@@ -190,11 +192,49 @@ SIMPLE-ERROR if not found. Otherwise returns NIL."
       (and error-on-missing
            (error "No document tracked for URI ~A" uri))))
 
-(defun ensure-line-starts (doc)
-  "Build the line-starts vector for DOC on demand. Cached on DOC."
-  (or (document-line-starts doc)
-      (setf (document-line-starts doc)
-            (compute-line-starts (document-text doc)))))
+(defun ensure-source-line-starts (doc)
+  "Build the line-starts vector over DOC's SOURCE-TEXT on demand,
+cached on DOC. LSP positions live in source coordinates -- this is
+the cache the position helpers consult."
+  (or (document-source-line-starts doc)
+      (setf (document-source-line-starts doc)
+            (compute-line-starts
+             (source-buffer-source-text (document-buffer doc))))))
+
+;;;; Doc-aware position conversions
+;;;;
+;;;; LSP positions arrive in source coordinates (the editor only knows
+;;;; the on-disk file). Analysis works in doc coordinates (the
+;;;; translated text). These two helpers are the only place handlers
+;;;; need to think about the boundary -- everything else stays in
+;;;; doc-text space.
+
+(defun lsp-position->doc-offset (doc line character
+                                 &key (encoding *server-position-encoding*))
+  "Convert LSP (LINE, CHARACTER), interpreted over DOC's SOURCE-TEXT,
+to a doc-offset in DOC's DOC-TEXT. Returns NIL if the source position
+doesn't surface in doc-text (e.g. inside a stripped comment)."
+  (let* ((buffer (document-buffer doc))
+         (source-text (source-buffer-source-text buffer))
+         (line-starts (ensure-source-line-starts doc))
+         (src-offset (lsp-position->char-offset
+                      source-text line character
+                      :encoding encoding :line-starts line-starts)))
+    (source-byte->doc-offset buffer src-offset)))
+
+(defun doc-range->lsp-range (doc start end
+                             &key (encoding *server-position-encoding*))
+  "Convert a doc-offset range [START, END] in DOC's DOC-TEXT to an
+LSP Range in SOURCE-TEXT coordinates. Returns NIL if either endpoint
+has no source counterpart (synthesized region)."
+  (let* ((buffer (document-buffer doc))
+         (source-text (source-buffer-source-text buffer))
+         (line-starts (ensure-source-line-starts doc))
+         (src-start (doc-offset->source-byte buffer start))
+         (src-end   (doc-offset->source-byte buffer end)))
+    (when (and src-start src-end)
+      (char-range->lsp-range source-text src-start src-end
+                             :encoding encoding :line-starts line-starts))))
 
 ;; ensure-document-analysis lives in indexer.lisp -- it uses the same
 ;; per-form in-package tracking the on-disk indexer does, so symbols

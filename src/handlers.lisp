@@ -204,7 +204,7 @@ serverCapabilities. Test verifies our ack of full sync."
          (let ((new-text (gethash "text" change)))
            (when new-text
              (setf (document-buffer doc) (build-source-buffer-for uri new-text)
-                   (document-line-starts doc) nil
+                   (document-source-line-starts doc) nil
                    (document-analysis doc) nil))))
        (when ver (setf (document-version doc) ver))))
     nil))
@@ -310,8 +310,10 @@ deferred until the coarse cost shows up in profiles."
 ;;;; strategy function added to *DEFINITION-STRATEGIES*.
 
 (defstruct defn-ctx
-  "Inputs every definition strategy needs. Built once per request."
-  doc text uri sym sym-start line-starts pkg)
+  "Inputs every definition strategy needs. Built once per request.
+TEXT and SYM-START live in doc-text space; LSP-coord conversions go
+through DOC (which carries the source-buffer + line-starts cache)."
+  doc text uri sym sym-start pkg)
 
 (defun build-defn-ctx (params)
   "Extract everything strategies need from the LSP request. Returns a
@@ -319,25 +321,20 @@ DEFN-CTX, or NIL if the request can't be answered (no doc, cursor not
 on a symbol)."
   (let ((doc (document-from-params params :error-on-missing nil)))
     (when doc
-      (let* ((text (document-text doc))
-             (uri  (text-document-uri params)))
+      (let ((text (document-text doc))
+            (uri  (text-document-uri params)))
         (multiple-value-bind (line character) (position-of params)
-          (let* ((line-starts (compute-line-starts text))
-                 (offset (lsp-position->char-offset
-                          text line character
-                          :encoding *server-position-encoding*
-                          :line-starts line-starts)))
+          (let ((offset (lsp-position->doc-offset doc line character)))
             ;; extract-symbol-at is forgiving about cursor placement
             ;; (works even when cursor is just past the symbol's end).
             ;; The resolver requires an offset *inside* the symbol;
             ;; we always give it sym-start.
             (multiple-value-bind (sym sym-start sym-end)
-                (extract-symbol-at text offset)
+                (and offset (extract-symbol-at text offset))
               (declare (ignore sym-end))
               (when (and sym (plusp (length sym)))
                 (make-defn-ctx :doc doc :text text :uri uri
                                :sym sym :sym-start sym-start
-                               :line-starts line-starts
                                :pkg (current-package-for-document doc))))))))))
 
 (defparameter *definition-strategies*
@@ -387,13 +384,12 @@ at the cursor. Returns a Location, an array of Locations, or NIL."
 
 (defun location-from-local-binder (local ctx)
   "LOCAL provenance -> same-doc Location at the binder name."
-  (let ((range (char-range->lsp-range
-                (defn-ctx-text ctx)
+  (let ((range (doc-range->lsp-range
+                (defn-ctx-doc ctx)
                 (cl-scope-resolver:local-start local)
                 (cl-scope-resolver:local-end local)
-                :encoding *server-position-encoding*
-                :line-starts (defn-ctx-line-starts ctx))))
-    (lsp-location-from-range (defn-ctx-uri ctx) range)))
+                :encoding *server-position-encoding*)))
+    (and range (lsp-location-from-range (defn-ctx-uri ctx) range))))
 
 (defun location-from-macro-chain (via-macros ctx)
   "VIA-MACROS provenance -> Location of the defmacro of the innermost
@@ -511,11 +507,10 @@ Uses cl-scope-resolver:analyze to walk the document once and visit
 every symbol-atom with a precomputed provenance. Two occurrences are
 references to the same binder iff their LOCAL provenances point at
 the same (start, end) source range — that's the binder identity."
-  (let* ((text (defn-ctx-text ctx))
+  (let* ((doc (defn-ctx-doc ctx))
          (sym-start (defn-ctx-sym-start ctx))
          (uri (defn-ctx-uri ctx))
-         (line-starts (defn-ctx-line-starts ctx))
-         (analysis (ensure-document-analysis (defn-ctx-doc ctx))))
+         (analysis (ensure-document-analysis doc)))
     (unless analysis
       (return-from local-references nil))
     (let* ((cursor-occ (occurrence-covering analysis sym-start))
@@ -531,15 +526,13 @@ the same (start, end) source range — that's the binder identity."
             (when (and (typep p 'cl-scope-resolver:local)
                        (= (cl-scope-resolver:local-start p) b-start)
                        (= (cl-scope-resolver:local-end   p) b-end))
-              (push (lsp-location-from-range
-                     uri
-                     (char-range->lsp-range
-                      text
-                      (cl-scope-resolver:occurrence-start occ)
-                      (cl-scope-resolver:occurrence-end occ)
-                      :encoding *server-position-encoding*
-                      :line-starts line-starts))
-                    refs))))
+              (let ((range (doc-range->lsp-range
+                            doc
+                            (cl-scope-resolver:occurrence-start occ)
+                            (cl-scope-resolver:occurrence-end occ)
+                            :encoding *server-position-encoding*)))
+                (when range
+                  (push (lsp-location-from-range uri range) refs))))))
         (nreverse refs)))))
 
 (defun system-symbol-p (sym)
@@ -575,19 +568,16 @@ COMMON-LISP-USER pass through."
 (defun completion-handler (params)
   (let ((doc (document-from-params params :error-on-missing nil)))
     (unless doc (return-from completion-handler +json-null+))
-    (let* ((text (document-text doc))
-           (line-starts (compute-line-starts text)))
+    (let ((text (document-text doc)))
       (multiple-value-bind (line character) (position-of params)
-        (let* ((offset (lsp-position->char-offset
-                        text line character
-                        :encoding *server-position-encoding*
-                        :line-starts line-starts))
-               (prefix (extract-prefix-at text offset))
+        (let* ((offset (lsp-position->doc-offset doc line character))
+               (prefix (and offset (extract-prefix-at text offset)))
                (pkg (current-package-for-document doc))
-               (raw (handler-case
-                        (with-swank-buffer-package (pkg)
-                          (swank:simple-completions prefix pkg))
-                      (error () nil))))
+               (raw (and prefix
+                         (handler-case
+                             (with-swank-buffer-package (pkg)
+                               (swank:simple-completions prefix pkg))
+                           (error () nil)))))
           (let ((items (swank-completions->lsp-items raw)))
             (if items
                 (make-completion-list items)
@@ -656,15 +646,10 @@ render markdown.")
 (defun hover-handler (params)
   (let ((doc (document-from-params params :error-on-missing nil)))
     (unless doc (return-from hover-handler +json-null+))
-    (let* ((text (document-text doc))
-           (line-starts (compute-line-starts text)))
+    (let ((text (document-text doc)))
       (multiple-value-bind (line character) (position-of params)
-        (let* ((offset (lsp-position->char-offset
-                        text line character
-                        :encoding *server-position-encoding*
-                        :line-starts line-starts))
-               (sym (extract-symbol-at text offset)))
-          (declare (ignore line-starts))
+        (let* ((offset (lsp-position->doc-offset doc line character))
+               (sym (and offset (extract-symbol-at text offset))))
           (unless (and sym (plusp (length sym)))
             (return-from hover-handler +json-null+))
           (or (lexical-hover doc offset sym)
@@ -951,16 +936,11 @@ two go together)."
 (defun signature-help-handler (params)
   (let ((doc (document-from-params params :error-on-missing nil)))
     (unless doc (return-from signature-help-handler +json-null+))
-    (let* ((text (document-text doc))
-           (line-starts (compute-line-starts text)))
+    (let ((text (document-text doc)))
       (multiple-value-bind (line character) (position-of params)
-        (let* ((offset (lsp-position->char-offset
-                        text line character
-                        :encoding *server-position-encoding*
-                        :line-starts line-starts))
-               (op (extract-operator-before text offset))
+        (let* ((offset (lsp-position->doc-offset doc line character))
+               (op (and offset (extract-operator-before text offset)))
                (pkg (current-package-for-document doc)))
-          (declare (ignore line-starts))
           (unless (and op (plusp (length op)))
             (return-from signature-help-handler +json-null+))
           (let ((arglist (handler-case

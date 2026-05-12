@@ -104,6 +104,37 @@ pipeline -- so per-extension prefix translators apply."
     (is (= 3 (swank-lsp::doc-offset->source-byte b 3)))
     (is (= 4 (swank-lsp::source-byte->doc-offset b 4)))))
 
+(test position-helpers-round-trip-through-prefix-translator
+  ;; Use the prefix translator (use-default-package-for-extension) as a
+  ;; stand-in for a real non-identity translator. Source-text is the
+  ;; user's file; doc-text has "(in-package :tt-pkg)\n" prepended.
+  ;; LSP coordinates live in source-text space; analysis lives in
+  ;; doc-text space. The helpers must bridge the two cleanly.
+  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal))
+        (swank-lsp::*byte-stream-translators*       (make-hash-table :test 'equal)))
+    (swank-lsp:use-default-package-for-extension "tt" "tt-pkg")
+    (let* ((doc (%doc-via-pipeline "file:///x/a.tt" "(some-symbol)"))
+           (prefix-len 21))  ; "(in-package :tt-pkg)\n"
+      (is (string= "(some-symbol)"
+                   (swank-lsp::source-buffer-source-text
+                    (swank-lsp::document-buffer doc))))
+      ;; Inbound: LSP {0,0} -> source byte 0 -> doc-offset 0+prefix-len.
+      (is (eql prefix-len (swank-lsp::lsp-position->doc-offset doc 0 0)))
+      ;; Inbound: LSP {0,1} -> source byte 1 ('s') -> doc-offset 22.
+      (is (eql (1+ prefix-len) (swank-lsp::lsp-position->doc-offset doc 0 1)))
+      ;; Outbound: doc-range covering 'some-symbol' (doc 22..33) maps
+      ;; back to source bytes 1..12 -> LSP (0,1)..(0,12).
+      (let ((range (swank-lsp::doc-range->lsp-range
+                    doc (+ prefix-len 1) (+ prefix-len 12))))
+        (is (hash-table-p range))
+        (is (eql 0  (gethash "line"      (gethash "start" range))))
+        (is (eql 1  (gethash "character" (gethash "start" range))))
+        (is (eql 0  (gethash "line"      (gethash "end"   range))))
+        (is (eql 12 (gethash "character" (gethash "end"   range)))))
+      ;; Outbound: a range entirely inside the synthesized prefix has
+      ;; no source counterpart -- NIL.
+      (is (null (swank-lsp::doc-range->lsp-range doc 0 prefix-len))))))
+
 (test source-buffer-prepend-maps-prefix-to-nil
   (let* ((base (swank-lsp::make-source-buffer "hi"))
          (p    (swank-lsp::source-buffer-prepend base "ABC")))

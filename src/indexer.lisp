@@ -185,16 +185,15 @@ chains / form_expanded_macros). No-op if the file isn't indexed yet."
    path mtime (get-universal-time))
   (sqlite:last-insert-rowid conn))
 
-(defun insert-form-row (conn file-id form)
-  "Insert a `forms` row from ANALYZED-FORM, return its rowid."
+(defun insert-form-row (conn file-id src-start src-end package-name)
+  "Insert a `forms` row, return its rowid. SRC-START / SRC-END are
+source-byte offsets (translated from doc-offsets by the caller -- see
+WRITE-ANALYZED-FORM)."
   (sqlite:execute-non-query
    conn
    "INSERT INTO forms (file_id, start_offset, end_offset, package)
     VALUES (?, ?, ?, ?)"
-   file-id
-   (analyzed-form-start form)
-   (analyzed-form-end form)
-   (analyzed-form-package-name form))
+   file-id src-start src-end package-name)
   (sqlite:last-insert-rowid conn))
 
 (defun insert-form-expanded-macros (conn form-id macros)
@@ -210,39 +209,55 @@ NOT NULL macro_package)."
           VALUES (?, ?, ?)"
          form-id (symbol-name sym) pkg)))))
 
-(defun provenance->row-fields (prov file-id)
+(defun provenance->row-fields (prov file-id buffer)
   "Convert a PROVENANCE to (prov_kind, binder_file_id, binder_start,
-binder_end). LOCAL fills the binder slots; everything else leaves
-them NULL."
+binder_end). LOCAL fills the binder slots with source-byte offsets
+translated through BUFFER -- returns (NIL NIL NIL NIL) if either
+endpoint is inside a synthesized region (caller drops the occurrence).
+VIA-MACROS / NONE carry no binder positions."
   (etypecase prov
     (cl-scope-resolver:local
-     (values "local" file-id
-             (cl-scope-resolver:local-start prov)
-             (cl-scope-resolver:local-end prov)))
+     (let ((s (doc-offset->source-byte
+               buffer (cl-scope-resolver:local-start prov)))
+           (e (doc-offset->source-byte
+               buffer (cl-scope-resolver:local-end prov))))
+       (if (and s e)
+           (values "local" file-id s e)
+           (values nil nil nil nil))))
     (cl-scope-resolver:via-macros
      (values "via-macros" nil nil nil))
     (cl-scope-resolver:none
      (values "none" nil nil nil))))
 
-(defun insert-occurrence-row (conn file-id form-id occ)
-  "Insert one occurrences row, return its rowid."
-  (let ((sym (cl-scope-resolver:occurrence-name occ)))
-    (multiple-value-bind (prov-kind b-file b-start b-end)
-        (provenance->row-fields
-         (cl-scope-resolver:occurrence-provenance occ) file-id)
-      (sqlite:execute-non-query
-       conn
-       "INSERT INTO occurrences
-          (file_id, form_id, start_offset, end_offset, name, package,
-           prov_kind, binder_file_id, binder_start, binder_end)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-       file-id form-id
-       (cl-scope-resolver:occurrence-start occ)
-       (cl-scope-resolver:occurrence-end occ)
-       (symbol-name sym)
-       (symbol-package-name sym)
-       prov-kind b-file b-start b-end)
-      (sqlite:last-insert-rowid conn))))
+(defun insert-occurrence-row (conn file-id form-id occ buffer)
+  "Insert one occurrences row, return its rowid -- or NIL if the
+occurrence sits in a region with no source counterpart (synthesized
+text from a translator); callers should treat NIL the same as 'didn't
+get indexed'."
+  (let ((src-start (doc-offset->source-byte
+                    buffer (cl-scope-resolver:occurrence-start occ)))
+        (src-end   (doc-offset->source-byte
+                    buffer (cl-scope-resolver:occurrence-end occ)))
+        (sym (cl-scope-resolver:occurrence-name occ)))
+    (when (and src-start src-end)
+      (multiple-value-bind (prov-kind b-file b-start b-end)
+          (provenance->row-fields
+           (cl-scope-resolver:occurrence-provenance occ) file-id buffer)
+        ;; LOCAL with an unmappable binder degrades to NONE rather than
+        ;; dropping the whole occurrence: the symbol-name/package row
+        ;; is still useful for cross-file references.
+        (let ((kind (or prov-kind "none")))
+          (sqlite:execute-non-query
+           conn
+           "INSERT INTO occurrences
+              (file_id, form_id, start_offset, end_offset, name, package,
+               prov_kind, binder_file_id, binder_start, binder_end)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+           file-id form-id src-start src-end
+           (symbol-name sym)
+           (symbol-package-name sym)
+           kind b-file b-start b-end)
+          (sqlite:last-insert-rowid conn))))))
 
 (defun insert-chain-rows (conn occ-id prov)
   "If PROV is VIA-MACROS, insert one chains row per chain step.
@@ -260,24 +275,36 @@ NOT NULL macro_package)."
                  VALUES (?, ?, ?, ?)"
                 occ-id i (symbol-name sym) pkg))))
 
-(defun write-analyzed-form (conn file-id form)
+(defun write-analyzed-form (conn file-id form buffer)
   "Insert one form's worth of rows: the forms row, its
-form_expanded_macros, its occurrences, each occurrence's chain steps."
-  (let ((form-id (insert-form-row conn file-id form)))
-    (insert-form-expanded-macros conn form-id
-                                 (analyzed-form-expanded-macros form))
-    (dolist (occ (analyzed-form-occurrences form))
-      (let ((occ-id (insert-occurrence-row conn file-id form-id occ)))
-        (insert-chain-rows conn occ-id
-                           (cl-scope-resolver:occurrence-provenance occ))))))
+form_expanded_macros, its occurrences, each occurrence's chain steps.
+Form/occurrence positions are doc-offsets; BUFFER provides the
+doc->source translation. Forms that don't translate to source (fully
+synthesized by a translator) are dropped."
+  (let ((src-start (doc-offset->source-byte
+                    buffer (analyzed-form-start form)))
+        (src-end   (doc-offset->source-byte
+                    buffer (analyzed-form-end form))))
+    (when (and src-start src-end)
+      (let ((form-id (insert-form-row conn file-id src-start src-end
+                                      (analyzed-form-package-name form))))
+        (insert-form-expanded-macros conn form-id
+                                     (analyzed-form-expanded-macros form))
+        (dolist (occ (analyzed-form-occurrences form))
+          (let ((occ-id (insert-occurrence-row conn file-id form-id occ buffer)))
+            (when occ-id
+              (insert-chain-rows conn occ-id
+                                 (cl-scope-resolver:occurrence-provenance occ)))))))))
 
 ;;;; ---- Per-file entry point ----
 
 (defun index-file (conn path)
-  "Re-index PATH into CONN. Atomic: reads source from disk, applies
-any byte-stream-translator registered for the file extension,
-analyzes per-form, replaces all rows for this file in a single
-transaction.
+  "Re-index PATH into CONN. Atomic: reads source from disk, builds the
+source-buffer (composing any registered translators for the file
+extension), analyzes the doc-text per form, then translates each
+form's doc-offsets through the buffer's doc->source map before
+writing source-byte offsets to SQLite. Replaces all rows for this
+file in a single transaction.
 
 Returns the file_id, or NIL if the file couldn't be read.
 
@@ -290,15 +317,15 @@ layer above this; index-file itself is a single transaction."
            (source (handler-case (read-file-as-string path-string)
                      (error () nil))))
       (unless source (return-from index-file nil))
-      (let* ((translated (apply-byte-stream-translator
-                          (path->file-uri path-string) source))
-             (forms (analyze-file-source translated))
+      (let* ((buffer (build-source-buffer-for
+                      (path->file-uri path-string) source))
+             (forms (analyze-file-source (source-buffer-doc-text buffer)))
              (mtime (or (file-write-date path-string) 0)))
         (sqlite:with-transaction conn
           (delete-file-rows conn path-string)
           (let ((file-id (insert-file-row conn path-string mtime)))
             (dolist (form forms)
-              (write-analyzed-form conn file-id form))
+              (write-analyzed-form conn file-id form buffer))
             file-id))))))
 
 ;;;; ---- Project enumeration ----

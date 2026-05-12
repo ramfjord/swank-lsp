@@ -1,6 +1,6 @@
 # Plan: adopt ELP's translated-template API
 
-**Status:** in progress — milestone 1 done.
+**Status:** in progress — milestones 1 and 2 done.
 
 ## Why
 
@@ -199,6 +199,38 @@ milestone leaves the tree in a working state.
 Milestones 1–4 land in swank-lsp without breaking anything (no
 caller has switched yet). Milestone 5 is the cutover in
 home-media-server and requires the new ELP to be present.
+
+## Decisions made during milestone 2
+
+- **Doc-aware position helpers live in document.lisp, not position.lisp.**
+  `position.lisp` is loaded before `source-buffer.lisp` and
+  `document.lisp` (because `document.lisp` uses `compute-line-starts`
+  at definition time), so the buffer-aware variants live next to the
+  rest of the doc surface. Names: `lsp-position->doc-offset doc line
+  character` and `doc-range->lsp-range doc start end`.
+- **Line-starts cache flipped to source-text.** The `document.line-starts`
+  slot was never read; renamed to `source-line-starts` with intent
+  spelled out (LSP coordinates live in source space, so this is what
+  the helpers consult). One usage site in `did-change-handler` updated.
+- **`defn-ctx-line-starts` removed.** The cache lives on the doc now;
+  carrying it through the strategy context was redundant. `defn-ctx`
+  also keeps `text` since handlers still do string ops on doc-text.
+- **Indexer write-path translates at the SQL boundary, not at analysis
+  time.** `analyze-file-source` keeps producing doc-offsets;
+  `write-analyzed-form` translates form/occurrence offsets through
+  the buffer's `doc->source` map before insert. Forms whose endpoints
+  are NIL (fully synthesized) are dropped; occurrences likewise.
+- **LOCAL provenance with an unmappable binder degrades to NONE**
+  rather than dropping the whole occurrence row. Keeps the
+  symbol-name/package row useful for cross-file references while
+  acknowledging the binder doesn't live in source. Unlikely to fire
+  in practice but worth being explicit.
+- **`index-file`'s call to the removed `apply-byte-stream-translator`
+  was a milestone-1 regression caught here.** Tests had passed only
+  because the running image still held the stale binding from before
+  the function's removal — a fresh load would have errored. Replaced
+  with `build-source-buffer-for` and threaded the buffer through
+  `write-analyzed-form`.
 
 ## Decisions made during milestone 1
 
