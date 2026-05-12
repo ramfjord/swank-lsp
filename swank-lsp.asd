@@ -27,6 +27,7 @@
                ;; jsonrpc, the monkey-patch is both redundant and breaks
                ;; things.
                (:file "position")
+               (:file "source-buffer")
                (:file "document")
                (:file "derived-type")
                (:file "derived-type-sbcl" :if-feature :sbcl)

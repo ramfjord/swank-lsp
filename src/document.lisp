@@ -7,62 +7,94 @@
 ;;;; is a Phase 4 candidate; for typical dev usage on files small
 ;;;; enough to retype every keystroke, full-text is unproblematic.
 
-(defstruct (document (:conc-name document-))
+(defstruct (document (:conc-name document-)
+                     (:constructor %make-document))
   uri
-  text
+  ;; SOURCE-BUFFER for this document -- holds source-text, the
+  ;; (possibly translated) doc-text the analyzer sees, and the
+  ;; bidirectional position map. Built from incoming text via
+  ;; BUILD-SOURCE-BUFFER-FOR; see src/source-buffer.lisp.
+  buffer
   version
   language-id
-  ;; Cached line-starts vector -- invalidated on text change. Built
-  ;; lazily by ENSURE-LINE-STARTS.
+  ;; Cached line-starts vector over DOC-TEXT. Invalidated whenever
+  ;; BUFFER changes. Built lazily by ENSURE-LINE-STARTS.
   (line-starts nil)
-  ;; Cached cl-scope-resolver:analysis of TEXT. Invalidated on text
+  ;; Cached cl-scope-resolver:analysis of doc-text. Invalidated on text
   ;; change (set to NIL in did-change-handler). Built lazily by
   ;; ENSURE-DOCUMENT-ANALYSIS so the first definition / references
   ;; query against a buffer pays for the walk and subsequent ones
-  ;; reuse it. Co-located with TEXT so the cache is correct by
-  ;; construction: any code path that mutates TEXT must nil this.
+  ;; reuse it. Co-located with BUFFER so the cache is correct by
+  ;; construction: any code path that swaps BUFFER must nil this.
   (analysis nil))
+
+(declaim (ftype (function (&key (:uri t) (:text t) (:buffer t)
+                                (:version t) (:language-id t))
+                          document)
+                make-document))
+(defun make-document (&key uri text buffer version language-id)
+  "Construct a document. Pass exactly one of TEXT (identity buffer)
+or BUFFER (already-built source-buffer)."
+  (when (and text buffer)
+    (error "make-document: pass either :TEXT or :BUFFER, not both"))
+  (%make-document :uri uri
+                  :buffer (or buffer (make-source-buffer (or text "")))
+                  :version version
+                  :language-id language-id))
+
+(declaim (ftype (function (document) string) document-text))
+(defun document-text (doc)
+  "Doc-text the analyzer/handlers operate on. Pass-through to the
+document's SOURCE-BUFFER. For .lisp files this is identical to the
+on-disk text; for translated files (e.g. .elp) it is the translated form."
+  (source-buffer-doc-text (document-buffer doc)))
+
+(defun (setf document-text) (text doc)
+  "Convenience setter for tests and code paths that don't yet manage
+buffers directly: wraps TEXT in an identity source-buffer."
+  (setf (document-buffer doc) (make-source-buffer text))
+  text)
 
 (defvar *document-store* (make-hash-table :test 'equal)
   "URI string -> DOCUMENT.")
 
-;;;; Byte-stream translators
+;;;; Embedded-language translators
 ;;;;
-;;;; Embedded-language support hook. A translator is (URI TEXT) →
-;;;; TRANSLATED-TEXT, registered against a filename extension. When
-;;;; a document arrives via didOpen / didChange and its URI's
-;;;; extension matches a registered translator, the function is
-;;;; called on the incoming text before STORE-DOCUMENT sees it.
+;;;; A translator is a function (SOURCE-BUFFER -> SOURCE-BUFFER): it
+;;;; consumes the previous buffer in the chain and returns one whose
+;;;; DOC-TEXT is the translated form, with doc<->source maps composed
+;;;; onto the input's. The pipeline starts from an identity buffer
+;;;; built from the file's raw bytes; each registered translator
+;;;; rewrites the doc-text further. The final source-buffer is what
+;;;; the document store holds.
 ;;;;
-;;;; The downstream pipeline — cl-scope-resolver, EXTRACT-SYMBOL-AT,
-;;;; PARSE-IN-PACKAGE, and the handlers — is unchanged: it always
-;;;; operates on the document's stored TEXT. So a translator can
-;;;; rewrite arbitrary surface syntax into Lisp without any handler
-;;;; needing to know.
+;;;; The downstream pipeline (cl-scope-resolver, EXTRACT-SYMBOL-AT,
+;;;; the indexer, handlers) operates on DOC-TEXT and remains unaware
+;;;; of translation. Translation-aware code lives at the wire boundary
+;;;; (position conversions, persisted index coordinates) -- not here.
 ;;;;
-;;;; The intended translator is byte-equivalent: same length, same
-;;;; line breaks, same byte at every code position. That keeps LSP
-;;;; positions round-trip-clean — clients don't need to translate
-;;;; positions on responses. ELP's elp:extract-code-text follows
-;;;; this convention.
-;;;;
-;;;; Registration is pull-based: producers (e.g. ELP) call
-;;;; (swank-lsp:register-byte-stream-translator "ext" #'fn) from their
-;;;; own load code. swank-lsp doesn't know about ELP and doesn't depend
-;;;; on any specific embedded language.
+;;;; The public surface exposes two named hooks so callers don't have
+;;;; to think about stack order:
+;;;;   (1) REGISTER-BYTE-STREAM-TRANSLATOR for the language-shape
+;;;;       translator (e.g. ELP turning a template into a lambda).
+;;;;   (2) USE-DEFAULT-PACKAGE-FOR-EXTENSION for the per-extension
+;;;;       default in-package, implemented as a built-in prefix
+;;;;       translator (SOURCE-BUFFER-PREPEND of "(in-package :foo)\n").
+;;;; BUILD-SOURCE-BUFFER-FOR composes them in the fixed order
+;;;; "language then prefix" so the prefix translator sees the
+;;;; language translator's already-translated doc-text.
 
 (defvar *byte-stream-translators* (make-hash-table :test 'equal)
-  "Filename-extension (lowercase, no dot) → translator function.
-Each translator is called as (TRANSLATOR URI TEXT) and must return a
-new TEXT string. See APPLY-BYTE-STREAM-TRANSLATOR. Prefer
-REGISTER-BYTE-STREAM-TRANSLATOR over direct hash mutation.")
+  "Filename-extension (lowercase, no dot) -> translator function.
+Each translator is called as (TRANSLATOR SOURCE-BUFFER) and must
+return a new SOURCE-BUFFER. Prefer REGISTER-BYTE-STREAM-TRANSLATOR
+over direct hash mutation.")
 
 (defvar *default-package-for-extension* (make-hash-table :test 'equal)
-  "Filename-extension (lowercase, no dot) → CL package name (string).
-Fallback used by CURRENT-PACKAGE-FOR-DOCUMENT when the document text
-has no (in-package …) form. Lets a project say `.elp files default to
-:mediaserver` without injecting an in-package form into translated
-text. Prefer USE-DEFAULT-PACKAGE-FOR-EXTENSION over direct mutation.")
+  "Filename-extension (lowercase, no dot) -> CL package name (string).
+Used by BUILD-SOURCE-BUFFER-FOR to prepend an (in-package …) form to
+the doc-text of files of that extension that have no own in-package.
+Prefer USE-DEFAULT-PACKAGE-FOR-EXTENSION over direct mutation.")
 
 (declaim (ftype (function (string) (or null string)) uri-extension))
 (defun uri-extension (uri)
@@ -83,37 +115,44 @@ case, and return the canonical form *BYTE-STREAM-TRANSLATORS* and
 
 (defun register-byte-stream-translator (extension translator)
   "Register TRANSLATOR for files of EXTENSION (e.g. \"elp\" or
-\".elp\"). TRANSLATOR is called as (FN URI TEXT) and must return a
-position-preserving translated TEXT — same length, same line breaks,
-same byte at every Lisp-relevant position. Replaces any prior
-registration for the same extension."
+\".elp\"). TRANSLATOR is a function (SOURCE-BUFFER -> SOURCE-BUFFER):
+it receives the current source-buffer (initially identity over the
+file's raw bytes) and returns a new source-buffer whose DOC-TEXT is
+the translated form, with composed doc<->source maps. Replaces any
+prior registration for the same extension."
   (setf (gethash (normalize-extension extension) *byte-stream-translators*)
         translator))
 
 (defun use-default-package-for-extension (extension package-name)
   "Tell swank-lsp that files of EXTENSION (e.g. \"elp\" or \".elp\")
-should resolve symbols in PACKAGE-NAME by default. An explicit
-(in-package …) in the file text still wins; this only kicks in when
-no such form is found."
+should resolve symbols in PACKAGE-NAME by default. Implemented as a
+prefix translator that prepends \"(in-package :PACKAGE-NAME)\" to
+the doc-text -- but only when the file doesn't already have its own
+in-package form. An explicit (in-package …) in the file still wins."
   (setf (gethash (normalize-extension extension)
                  *default-package-for-extension*)
         package-name))
 
-(declaim (ftype (function ((or null string) (or null string)) (or null string))
-                apply-byte-stream-translator))
-(defun apply-byte-stream-translator (uri text)
-  "If URI's extension is registered in *BYTE-STREAM-TRANSLATORS*, call
-that translator on (URI, TEXT) and return its result. Otherwise return
-TEXT unchanged. NIL URI / NIL TEXT short-circuit to TEXT."
-  (cond
-    ((or (null uri) (null text)) text)
-    (t
-     (let* ((extension (uri-extension uri))
-            (translator (and extension
-                             (gethash extension *byte-stream-translators*))))
-       (if translator
-           (funcall translator uri text)
-           text)))))
+(declaim (ftype (function ((or null string) (or null string)) source-buffer)
+                build-source-buffer-for))
+(defun build-source-buffer-for (uri text)
+  "Compose the source-buffer for URI's TEXT. Starts from an identity
+buffer over (OR TEXT \"\"); applies any registered language translator
+for the URI's extension; then prepends an (in-package …) form if a
+per-extension default is set AND the resulting doc-text has no own
+in-package. Order is fixed -- language translator first, prefix
+translator second -- so the prefix is added on top of translated
+output."
+  (let* ((ext       (and uri (uri-extension uri)))
+         (lang-fn   (and ext (gethash ext *byte-stream-translators*)))
+         (pkg       (and ext (gethash ext *default-package-for-extension*)))
+         (buffer    (make-source-buffer (or text ""))))
+    (when lang-fn
+      (setf buffer (funcall lang-fn buffer)))
+    (when (and pkg (not (parse-in-package (source-buffer-doc-text buffer))))
+      (setf buffer (source-buffer-prepend
+                    buffer (format nil "(in-package :~A)~%" pkg))))
+    buffer))
 
 (defvar *document-store-lock* (bordeaux-threads:make-lock "swank-lsp document store"))
 
@@ -233,17 +272,15 @@ a string and the start offset of the prefix."
                 current-package-for-document))
 (defun current-package-for-document (doc)
   "Best-effort package name for DOC. Returns a string suitable for
-swank's PACKAGE arg. Priority:
-  1. (in-package …) parsed from doc text wins (explicit beats implicit).
-  2. *DEFAULT-PACKAGE-FOR-EXTENSION* keyed on the URI's extension.
-  3. \"CL-USER\"."
+swank's PACKAGE arg.
+
+Reads from DOC's doc-text. The per-extension default-package, when
+set, has been baked in by BUILD-SOURCE-BUFFER-FOR as a prepended
+(in-package …) -- so parsing doc-text covers both the explicit-form
+case and the per-extension-default case. Falls back to \"CL-USER\"."
   (let* ((text (and doc (document-text doc)))
          (parsed (and text (parse-in-package text))))
-    (or parsed
-        (let* ((uri (and doc (document-uri doc)))
-               (ext (and uri (uri-extension uri))))
-          (and ext (gethash ext *default-package-for-extension*)))
-        "CL-USER")))
+    (or parsed "CL-USER")))
 
 (defun parse-in-package (text)
   "Scan TEXT for the first (in-package ...) form near the top. Returns

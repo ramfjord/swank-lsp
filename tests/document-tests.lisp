@@ -62,40 +62,74 @@
                     (swank-lsp::parse-in-package
                      (format nil ";; preface~%(in-package :bar)")))))
 
+(defun %doc-via-pipeline (uri text)
+  "Build a document the way did-open does -- through the translator
+pipeline -- so per-extension prefix translators apply."
+  (swank-lsp::make-document
+   :uri uri
+   :buffer (swank-lsp::build-source-buffer-for uri text)
+   :version 1
+   :language-id "lisp"))
+
 (test use-default-package-for-extension-falls-back
   ;; Per-extension default applies when the doc has no (in-package ...).
-  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal)))
+  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal))
+        (swank-lsp::*byte-stream-translators*       (make-hash-table :test 'equal)))
     (swank-lsp:use-default-package-for-extension "elp" "mediaserver")
-    (let ((doc (swank-lsp::make-document
-                :uri "file:///x/foo.elp"
-                :text "(some-form 1 2)"
-                :version 1
-                :language-id "elp")))
+    (let ((doc (%doc-via-pipeline "file:///x/foo.elp" "(some-form 1 2)")))
       (is (string= "mediaserver"
                    (swank-lsp::current-package-for-document doc))))))
 
 (test use-default-package-for-extension-accepts-leading-dot
-  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal)))
+  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal))
+        (swank-lsp::*byte-stream-translators*       (make-hash-table :test 'equal)))
     (swank-lsp:use-default-package-for-extension ".ELP" "foo")
-    (let ((doc (swank-lsp::make-document
-                :uri "file:///x/y.elp" :text "" :version 1 :language-id "elp")))
+    (let ((doc (%doc-via-pipeline "file:///x/y.elp" "")))
       (is (string= "foo" (swank-lsp::current-package-for-document doc))))))
 
 (test explicit-in-package-beats-extension-default
   ;; If the doc has (in-package ...), the per-extension default is ignored.
-  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal)))
+  (let ((swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal))
+        (swank-lsp::*byte-stream-translators*       (make-hash-table :test 'equal)))
     (swank-lsp:use-default-package-for-extension "elp" "mediaserver")
-    (let ((doc (swank-lsp::make-document
-                :uri "file:///x/foo.elp"
-                :text "(in-package :explicit-pkg)"
-                :version 1
-                :language-id "elp")))
+    (let ((doc (%doc-via-pipeline "file:///x/foo.elp" "(in-package :explicit-pkg)")))
       (is (string-equal "EXPLICIT-PKG"
                         (swank-lsp::current-package-for-document doc))))))
 
+(test source-buffer-identity-roundtrip
+  (let ((b (swank-lsp::make-source-buffer "hello")))
+    (is (eq (swank-lsp::source-buffer-source-text b)
+            (swank-lsp::source-buffer-doc-text b))
+        "identity buffer shares one string")
+    (is (= 3 (swank-lsp::doc-offset->source-byte b 3)))
+    (is (= 4 (swank-lsp::source-byte->doc-offset b 4)))))
+
+(test source-buffer-prepend-maps-prefix-to-nil
+  (let* ((base (swank-lsp::make-source-buffer "hi"))
+         (p    (swank-lsp::source-buffer-prepend base "ABC")))
+    (is (string= "ABChi" (swank-lsp::source-buffer-doc-text p)))
+    (is (string= "hi"    (swank-lsp::source-buffer-source-text p)))
+    (is (null (swank-lsp::doc-offset->source-byte p 0))
+        "prefix byte 0 has no source counterpart")
+    (is (null (swank-lsp::doc-offset->source-byte p 2))
+        "prefix byte 2 has no source counterpart")
+    (is (= 0 (swank-lsp::doc-offset->source-byte p 3))
+        "doc byte just past prefix maps to source byte 0")
+    (is (= 4 (swank-lsp::source-byte->doc-offset p 1))
+        "source byte 1 shifts by prefix length")
+    (is (= 5 (swank-lsp::source-byte->doc-offset p 2))
+        "source end maps to doc end")))
+
 (test register-byte-stream-translator-roundtrip
-  (let ((swank-lsp::*byte-stream-translators* (make-hash-table :test 'equal)))
+  ;; Translator contract: (source-buffer -> source-buffer). Re-emit a
+  ;; new identity buffer whose doc-text has been case-folded. (Not
+  ;; position-preserving in general -- char widths can change -- but
+  ;; fine for ASCII like this test uses.)
+  (let ((swank-lsp::*byte-stream-translators* (make-hash-table :test 'equal))
+        (swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal)))
     (swank-lsp:register-byte-stream-translator
-     ".upper" (lambda (uri text) (declare (ignore uri)) (string-upcase text)))
-    (is (string= "HELLO" (swank-lsp::apply-byte-stream-translator
-                          "file:///x/y.upper" "hello")))))
+     ".upper" (lambda (buffer)
+                (swank-lsp::make-source-buffer
+                 (string-upcase (swank-lsp::source-buffer-doc-text buffer)))))
+    (let ((b (swank-lsp::build-source-buffer-for "file:///x/y.upper" "hello")))
+      (is (string= "HELLO" (swank-lsp::source-buffer-doc-text b))))))
