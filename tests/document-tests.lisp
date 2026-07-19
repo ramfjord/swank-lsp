@@ -164,3 +164,58 @@ pipeline -- so per-extension prefix translators apply."
                  (string-upcase (swank-lsp::source-buffer-doc-text buffer)))))
     (let ((b (swank-lsp::build-source-buffer-for "file:///x/y.upper" "hello")))
       (is (string= "HELLO" (swank-lsp::source-buffer-doc-text b))))))
+
+;;;; The public translator seam (MAKE-TRANSLATED-SOURCE-BUFFER). The
+;;;; tests above only ever build identity or prepend buffers; these
+;;;; cover the ELP-shaped case -- a translator carrying its own
+;;;; non-trivial maps, including regions with no counterpart.
+
+(defun %mini-elp-translator (buffer)
+  "Stand-in for the real ELP translator. Source is \"hi <%(foo)%>\";
+the extracted doc-text is just \"(foo)\", living at source chars 5..9.
+Everything outside the <% %> is template literal with no doc image."
+  (let ((source (swank-lsp::source-buffer-source-text buffer))
+        (start 5) (end 10))
+    (swank-lsp:make-translated-source-buffer
+     source
+     (subseq source start end)
+     (lambda (doc-offset)
+       (and (<= 0 doc-offset (- end start)) (+ start doc-offset)))
+     (lambda (source-offset)
+       (and (<= start source-offset) (< source-offset end)
+            (- source-offset start))))))
+
+(test translated-source-buffer-maps-both-directions
+  (let ((b (%mini-elp-translator
+            (swank-lsp::make-source-buffer "hi <%(foo)%>"))))
+    (is (string= "(foo)" (swank-lsp::source-buffer-doc-text b)))
+    (is (string= "hi <%(foo)%>" (swank-lsp::source-buffer-source-text b)))
+    (is (= 5 (swank-lsp::doc-offset->source-byte b 0))
+        "doc start lands at the open of the embedded form")
+    (is (= 9 (swank-lsp::doc-offset->source-byte b 4)))
+    (is (= 0 (swank-lsp::source-byte->doc-offset b 5)))
+    (is (null (swank-lsp::source-byte->doc-offset b 0))
+        "template literal before <% has no doc image")
+    (is (null (swank-lsp::source-byte->doc-offset b 11))
+        "template literal after %> has no doc image")))
+
+(test translated-source-buffer-composes-with-prefix
+  ;; The language translator runs first, the in-package prefix second
+  ;; (see BUILD-SOURCE-BUFFER-FOR). The composed maps must account for
+  ;; both hops -- this is the arrangement home-media-server uses.
+  (let ((swank-lsp::*byte-stream-translators*       (make-hash-table :test 'equal))
+        (swank-lsp::*default-package-for-extension* (make-hash-table :test 'equal)))
+    (swank-lsp:register-byte-stream-translator "mini" #'%mini-elp-translator)
+    (swank-lsp:use-default-package-for-extension "mini" "mini-pkg")
+    (let* ((b (swank-lsp::build-source-buffer-for
+               "file:///x/y.mini" "hi <%(foo)%>"))
+           (prefix-len 23))  ; "(in-package :mini-pkg)\n"
+      (is (string= "(in-package :mini-pkg)
+(foo)" (swank-lsp::source-buffer-doc-text b)))
+      (is (null (swank-lsp::doc-offset->source-byte b 0))
+          "synthesized in-package prefix has no source counterpart")
+      (is (= 5 (swank-lsp::doc-offset->source-byte b prefix-len))
+          "past the prefix, doc maps through to the embedded form")
+      (is (= prefix-len (swank-lsp::source-byte->doc-offset b 5))
+          "source side of the embedded form shifts by the prefix"))))
+

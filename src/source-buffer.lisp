@@ -61,6 +61,33 @@ NIL if OFFSET is inside a synthesized region with no source counterpart."
 NIL if the byte doesn't surface in the doc text."
   (funcall (source-buffer-source->doc buffer) offset))
 
+(declaim (ftype (function (string string function function) source-buffer)
+                make-translated-source-buffer))
+(defun make-translated-source-buffer (source-text doc-text doc->source source->doc)
+  "Build a source-buffer for an embedded-language translator (see
+REGISTER-BYTE-STREAM-TRANSLATOR). SOURCE-TEXT is the file as the editor
+sees it; DOC-TEXT is the translated form handlers analyze.
+
+DOC->SOURCE and SOURCE->DOC are functions (INTEGER -> (OR INTEGER NULL))
+mapping between the two coordinate spaces, both in *character* offsets.
+Return NIL from DOC->SOURCE for synthesized doc regions with no source
+counterpart (ELP's lambda wrapper), and from SOURCE->DOC for source
+that doesn't surface in the doc text (the insides of <%# … %>).
+
+A translator whose upstream reports offsets in some other unit (bytes,
+say) is responsible for converting before it gets here.
+
+Maps are taken relative to SOURCE-TEXT, not to the doc-text of the
+buffer handed to the translator. That matches how translators actually
+run: BUILD-SOURCE-BUFFER-FOR applies the language translator to the
+identity base buffer, where doc-text and source-text coincide. A
+translator that wanted to compose on top of another translator's output
+would need to compose the maps itself."
+  (%make-source-buffer :source-text source-text
+                       :doc-text doc-text
+                       :doc->source doc->source
+                       :source->doc source->doc))
+
 (declaim (ftype (function (source-buffer string) source-buffer)
                 source-buffer-prepend))
 (defun source-buffer-prepend (buffer prefix)
