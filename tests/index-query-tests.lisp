@@ -124,8 +124,6 @@ too."
                            (ctx (swank-lsp::make-defn-ctx
                                  :doc doc :text b-text :uri b-uri
                                  :sym "FOO" :sym-start 18
-                                 :line-starts
-                                 (swank-lsp::compute-line-starts b-text)
                                  :pkg "COMMON-LISP-USER"))
                            (results (swank-lsp::project-references ctx)))
                       ;; Expect at least one location in a.lisp.
@@ -162,8 +160,6 @@ that would conflate same-name distinct lexical bindings."
                            (ctx (swank-lsp::make-defn-ctx
                                  :doc doc :text text :uri uri
                                  :sym "X" :sym-start 13
-                                 :line-starts
-                                 (swank-lsp::compute-line-starts text)
                                  :pkg "COMMON-LISP-USER")))
                       (is (null (swank-lsp::project-references ctx))))
                  (setf swank-lsp::*server* nil)))))
